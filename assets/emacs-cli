@@ -1,0 +1,25 @@
+#!/bin/sh
+# Resolve PATH invocation and relative symlinks before locating the app binary.
+launcher=$0
+case "$launcher" in
+  */*) ;;
+  *) launcher=$(command -v "$launcher") || exit 127 ;;
+esac
+links=0
+while :; do
+  launcher_dir=$(CDPATH= cd -P "$(dirname "$launcher")" && pwd) || exit 1
+  launcher="$launcher_dir/$(basename "$launcher")"
+  [ -L "$launcher" ] || break
+  links=$((links + 1))
+  if [ "$links" -gt 40 ]; then
+    printf '%s\n' 'emacs: too many launcher symlinks' >&2
+    exit 1
+  fi
+  target=$(readlink "$launcher") || exit 1
+  case "$target" in
+    /*) launcher=$target ;;
+    *) launcher="$launcher_dir/$target" ;;
+  esac
+done
+binary_dir=$(CDPATH= cd -P "$launcher_dir/.." && pwd) || exit 1
+exec "$binary_dir/Emacs" "$@"

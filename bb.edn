@@ -1,0 +1,5 @@
+{:tasks
+ {build {:doc "Build a self-contained Emacs Mac app with AOT native Lisp"
+         :task (apply shell "bb" "mac-build.bb" *command-line-args*)}
+  test {:doc "Run builder tests"
+        :task (shell "bb" "test/mac_build_test.clj")}}}
