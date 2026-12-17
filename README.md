@@ -1,12 +1,12 @@
 # Emacs Mac build
 
-Build Emacs Mac as `build/Emacs.app`, with AOT native Lisp, modules, tree-sitter,
-GnuTLS, XML, RSVG and WebP. The builder clones
-`https://github.com/jdtsmith/emacs-mac` into `emacs-source/` if absent and reuses
-that checkout when present. Homebrew supplies build dependencies; runtime dylibs
-and GCC support libraries are copied into the app and their load paths are rewritten.
+Builds Emacs Mac as `build/Emacs.app` with AOT native Lisp, modules, tree-sitter,
+GnuTLS, XML, RSVG and WebP. Runtime dylibs and GCC support libraries are bundled
+into the app and their load paths rewritten.
 
-Requires Babashka (`bb`) and Xcode Command Line Tools:
+## Requirements
+
+Babashka (`bb`) and Xcode Command Line Tools:
 
 ```sh
 brew install autoconf automake pkgconf texinfo gcc libgccjit \
@@ -17,7 +17,7 @@ open build/Emacs.app
 bb test
 ```
 
-Options:
+## Options
 
 ```sh
 bb build --jobs 6
@@ -26,131 +26,57 @@ bb build --sha d3e85a112a4fed550961cdf111814ab7a6b9af89
 bb build --with-xwidgets --icon /path/to/icon.png
 bb build --icon /path/to/icon.icns
 bb build --fd-setsize 1024
+bb build --no-sign      # skip final seal (ad-hoc signing still applied)
+bb build --help
 ```
 
-Xwidgets is off unless `--with-xwidgets` is present. Icons may be local ICNS files,
-square PNG/JPEG images (1024 × 1024 recommended), or HTTPS URLs for those icon
-formats. Downloads and redirects require HTTPS, with a 15-second connection
-timeout, a 120-second total timeout, and a 20 MiB size limit. ICNS files are
-validated by decoding with `iconutil` before copying; PNG/JPEG images are checked
-for square dimensions and converted with `sips` and `iconutil`.
-An icon override removes any existing asset catalog and conflicting
-icon metadata so macOS uses the custom icon. Without `--icon`, the upstream
-icon is preserved.
+- **Xwidgets** is off unless `--with-xwidgets` is given.
+- **Icons:** local `.icns`, square PNG/JPEG (1024×1024 recommended), or HTTPS URLs to those. ICNS is validated with `iconutil`; PNG/JPEG are checked for squareness and converted with `sips` and `iconutil`. An icon override removes the asset catalog and conflicting icon metadata. Without `--icon`, the upstream icon is kept.
+- **Downloads:** HTTPS only, 15 s connect timeout, 120 s total, 20 MiB limit.
+- **File descriptors:** default `FD_SETSIZE=10000` (with `_DARWIN_UNLIMITED_SELECT`), following the [Mac-port recommendation](https://github.com/jdtsmith/emacs-mac#self-contained). Minimum 1024. It is compile-time, so changing it needs a fresh build. It does not raise the OS open-file limit, and very large values can cost performance.
 
-File-descriptor capacity defaults to 10000, following the
-[Mac-port recommendation](https://github.com/jdtsmith/emacs-mac#self-contained)
-and the [NS builder's default](https://github.com/jimeh/build-emacs-for-macos#build-script),
-to leave room for LSP servers and other connections. The build defines
-`FD_SETSIZE=10000` and `_DARWIN_UNLIMITED_SELECT`. Override with `--fd-setsize N`
-(minimum 1024). This is a compile-time setting; changing it requires a fresh
-build. It does not raise the operating system's open-file limit. Larger values
-can carry a performance cost, as the Mac-port README notes.
+## Source
 
-`--no-sign`
-skips the final app seal; rewritten Mach-O code still receives the ad-hoc signatures
-required by Apple Silicon. `--help` lists the arguments.
+- Clones `https://github.com/jdtsmith/emacs-mac` into `emacs-source/` if absent; otherwise reuses the checkout without pulling or changing HEAD. `emacs-source/` is git-ignored.
+- `--repo` sets the URL for a new clone. For an existing checkout it must match origin; move the directory aside to use another repo. New clones are shallow and cleaned up if they fail.
+- Without `--sha`, the checkout's HEAD is built. `--sha` takes a full 40-digit SHA and fetches it from origin only if missing. It does not change your working files.
+- `--dry-run` prints the clone/fetch steps without touching the network or filesystem.
+- Tree-sitter 0.25 is selected for this checkout.
 
-`--repo URL` selects the repository for a new clone; it defaults to
-`https://github.com/jdtsmith/emacs-mac`. An existing `emacs-source/` checkout is
-reused without pulling or changing its HEAD. An explicit `--repo` must match
-its origin; move the directory aside to use another repository. New clones
-are shallow, and failed clones are cleaned up.
+## How the build works
 
-Without `--sha`, the builder uses the checkout's HEAD. `--sha` selects a full
-40-digit commit SHA and fetches it from origin only when missing locally. It
-does not check out that commit or change your working files. `--repo` and
-`--sha` can be combined. `--dry-run` prints clone/fetch steps without network
-access or filesystem changes. `emacs-source/` is ignored by Git.
+1. **Snapshot:** tracked files at the selected commit are copied to `build/source`, and a small macOS startup hook is added. Tracked files must be clean; untracked files are ignored. A snapshot is reused only if the revision, compiler configuration and hook match. It is built in a temp directory and published only on success.
+2. **Compile:** autogen, configure, make, make install. Apple Clang builds Emacs; libgccjit compiles Lisp. GCC and libgccjit major versions must match. `-O2` is added unless `CFLAGS` already sets an optimization level. On macOS 26 with a macOS 27+ SDK, gnulib's `pipe2` fallback is selected.
+3. **Environment:** build tools run without inherited include, compiler-search, pkg-config or `DYLD_*` overrides. `PKG_CONFIG_PATH` contains only the selected Homebrew formulas. `LIBRARY_PATH` is built from the Homebrew GCC/libgccjit paths; SDK libraries are omitted (Clang finds the SDK via `xcrun --show-sdk-path`). Explicit flags, `SDKROOT`, `PATH` and unrelated variables are kept. Generated flags already in `CPPFLAGS`/`LDFLAGS` are not duplicated.
+4. **Bundle:** recursive dylib dependencies go to `Contents/Frameworks`, GCC archives to `Contents/Resources/gcc`, AOT Lisp to `Contents/native-lisp`. Load paths in executables, helpers and `.eln` files are rewritten relative to their loader. Universal binaries must have matching dependencies and runpaths across architectures. Missing dependencies or filename collisions fail the build. Header space is tested on disposable copies first, and a symlink audit rejects broken or escaping links.
+5. **Sign:** the bundle is ad-hoc signed last (Apple Silicon requires this). Verification checks modules, native Org, TLS, tree-sitter and AOT lookup, compiles a function with an empty environment and `-Q`, and repeats after renaming the app and hiding the source. Native compilation runs under `sandbox-exec`, which blocks the Homebrew prefix.
+6. **Provenance:** `build/build.edn` records compiler flags and library paths (not the full `PATH`).
 
-The builder stages source under `build/source`, installs a
-small macOS startup hook in that copy, then runs autogen, configure, make and
-make install. Snapshots use tracked files at the selected commit. Tracked files must be
-clean; untracked files are excluded from the snapshot and do not prevent a build.
-A snapshot is reused only when source revision, compiler configuration and
-startup hook match. Snapshot creation uses
-a temporary directory and publishes the snapshot only after its preparation
-succeeds. Move `build/` aside to change those inputs or restart an interrupted
-AOT build. Each install recreates `build/Emacs.app`.
+To change snapshot inputs or restart an interrupted AOT build, move `build/` aside. Each install recreates `build/Emacs.app`.
 
-Apple Clang builds Emacs and libgccjit compiles Lisp. The builder checks that GCC
-and libgccjit major versions match. It adds `-O2` when inherited `CFLAGS` contains
-no optimization flag, and respects explicit flags such as `-O0` or `-O3`. On a
-macOS 26 host with a macOS 27-or-newer SDK it selects gnulib's `pipe2` fallback.
-Tree-sitter 0.25 is selected for this checkout.
-Build-time `LIBRARY_PATH` is constructed from the selected Homebrew GCC and
-libgccjit directories and GCC support archive locations; inherited entries are
-ignored. SDK libraries are intentionally omitted from `LIBRARY_PATH`; Apple
-Clang finds the selected SDK, whose path can be inspected with
-`xcrun --show-sdk-path`.
-Build, bundling and packaging tools run without inherited include-path,
-compiler-search, pkg-config-search or `DYLD_*` overrides. `PKG_CONFIG_PATH` contains only the
-selected Homebrew formula directories. The snapshot stamp records this filter
-policy, requiring a fresh build when it changes. Explicit compiler/linker flags,
-the selected `SDKROOT`, PATH and unrelated environment variables are preserved.
-Generated include/link flags already present in inherited `CPPFLAGS`
-or `LDFLAGS` are not added again. Other inherited flags, including quoted values
-and repeated paired options, are preserved.
+## Runtime notes
 
-The app contains recursive dylib dependencies under `Contents/Frameworks`, GCC
-archives/objects under `Contents/Resources/gcc`, and AOT Lisp under
-`Contents/native-lisp`. Dependencies in executables, helpers and `.eln` files are
-rewritten relative to their loader. Universal images are accepted when their
-dependency commands and runpaths match across architectures; differing layouts
-are rejected. Unresolved dependencies or filename collisions fail the build.
-Before changing bundle contents, the builder tries the required load-command
-edits on disposable copies to catch insufficient Mach-O header space. A separate
-symlink audit rejects broken links and links that escape the app. No NS-port
-visual patches are applied.
+- A dumped `before-init-hook` sets bundle-relative compiler library paths and `source-directory`, including with `-Q`. C sources are included for primitive navigation.
+- Privacy usage strings cover Desktop, Documents, Downloads, network and removable volumes, Apple Events, camera, microphone and speech. `NSMicrophoneUsageDescription` reads `Emacs requires permission to access the Microphone.`
+- No user PATH is injected.
+- At startup the Mac-port entry point removes `DYLD_LIBRARY_PATH`, `DYLD_FRAMEWORK_PATH`, `DYLD_FALLBACK_LIBRARY_PATH`, `DYLD_FALLBACK_FRAMEWORK_PATH`, `DYLD_VERSIONED_LIBRARY_PATH` and `DYLD_VERSIONED_FRAMEWORK_PATH`, re-executing if any were set, so Homebrew codecs don't shadow Apple's ImageIO. Library initializers still run first. `DYLD_PRINT_LIBRARIES`, `DYLD_INSERT_LIBRARIES` and PATH are preserved. Deliberate injection can still affect Emacs.
+- Running Emacs needs no Homebrew. Compiling new Lisp still needs Apple's assembler, linker and SDK.
+- The app targets the build machine's architecture and macOS version.
+- Preserve extended attributes when copying the bundle (Finder or `ditto`); the shell launchers rely on script signatures.
 
-A dumped `before-init-hook` sets bundle-relative compiler library paths and
-`source-directory`, including with `-Q`. C sources are included for
-primitive navigation. The app carries nine privacy usage descriptions for file
-access in Desktop, Documents, Downloads, network and removable volumes, plus
-Apple-event automation, camera, microphone and speech recognition. These cover
-file editing and user-invoked integrations; unrelated personal-data and device
-keys are omitted. `NSMicrophoneUsageDescription` retains the requested text:
-`Emacs requires permission to access the Microphone.` No user PATH is injected.
-
-The staged Mac-port entry point removes six inherited loader search variables:
-`DYLD_LIBRARY_PATH`, `DYLD_FRAMEWORK_PATH`, `DYLD_FALLBACK_LIBRARY_PATH`,
-`DYLD_FALLBACK_FRAMEWORK_PATH`, `DYLD_VERSIONED_LIBRARY_PATH` and
-`DYLD_VERSIONED_FRAMEWORK_PATH`. When any is present, it re-executes before GUI
-initialization so Homebrew codecs cannot override Apple's ImageIO libraries
-while loading toolbar TIFF images. PATH, upstream login-shell startup and other
-variables are preserved, including `DYLD_PRINT_LIBRARIES` and
-`DYLD_INSERT_LIBRARIES`. No shell command prefix is needed for normal
-`Emacs -Q` launches. This is a startup compatibility workaround: library
-initializers run before the cleanup, and again after a restart. Deliberate library
-injection can still affect Emacs.
-
-The bundle is ad-hoc signed after its contents are finalized. Verification checks
-modules, native Org loading, TLS, tree-sitter and AOT lookup, then compiles a Lisp
-function with an empty environment and `-Q`, bypassing the Mac-port login-shell
-reinvocation so shell startup files cannot repopulate that environment.
-It repeats checks after renaming the
-app and hiding the staged source, and uses `sandbox-exec` to deny access to the
-Homebrew prefix during native compilation. Build provenance is in
-`build/build.edn`. It records compiler flags and library paths but omits the
-build's full `PATH`.
-
-The CLI launcher resolves symlinks and forwards arguments to the app executable:
+## CLI
 
 ```sh
 build/Emacs.app/Contents/MacOS/bin/emacs -Q
 build/Emacs.app/Contents/MacOS/bin/emacsclient --version
 ```
 
-Running Emacs does not require Homebrew; compiling new Lisp still requires Apple's
-assembler/linker and SDK. The app targets the build machine's architecture and
-macOS environment. Developer ID signing, notarization and release packaging are
-outside this local builder. Preserve extended attributes when copying the signed
-bundle, for example with Finder or `ditto`, because its shell launchers use script
-signatures.
+Launchers resolve symlinks and forward arguments.
 
-Build/install behavior follows [railwaycat PR #419](https://github.com/railwaycat/homebrew-emacsmacport/pull/419/files).
-Runtime bundling and startup patterns are adapted from the local
-`build-emacs-for-macos` project.
+## Out of scope
 
-The builder's code is licensed under [MIT](LICENSE). Emacs and bundled
-dependencies retain their own licenses.
+Developer ID signing, notarization and release packaging. No NS-port visual patches are applied.
+
+## License
+
+Builder code: [MIT](LICENSE). Emacs and bundled dependencies keep their own licenses.
